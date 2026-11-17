@@ -2,6 +2,11 @@
 
 TL;DR: consequential choices, newest first, ≤5 lines each. Format: Date · Decision · Why · Rejected · Consequence.
 
+2026-11-17 · Import Quartet logs as estimated active time.
+Why: recover missing PC and Deck history; the owner approved.
+Rejected: replace November rows or assign Deck time to Windows.
+Consequence: 30 rows sync; Deck has its own device; the import excludes sleep.
+
 2026-11-15 · Breakdowns read cached device totals and show their own loading status.
 Why: a raw-history scan after the charts loaded made the view appear frozen.
 Rejected: repeated history scans and network waits for device names.
