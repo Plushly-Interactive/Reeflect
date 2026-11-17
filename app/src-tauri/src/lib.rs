@@ -5,6 +5,8 @@
 mod android;
 #[cfg(windows)]
 mod dpapi;
+#[cfg(windows)]
+mod controller;
 #[cfg(target_os = "android")]
 mod keystore;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]

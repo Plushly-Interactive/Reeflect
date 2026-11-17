@@ -269,7 +269,8 @@ fn last_input(now: i64) -> i64 {
         if !GetLastInputInfo(&mut info).as_bool() {
             return now;
         }
-        now - GetTickCount().wrapping_sub(info.dwTime) as i64
+        let keyboard_mouse = now - GetTickCount().wrapping_sub(info.dwTime) as i64;
+        keyboard_mouse.max(crate::controller::last_input(now).unwrap_or(i64::MIN))
     }
 }
 
@@ -442,6 +443,7 @@ fn idle_ms(app: &AppHandle) -> i64 {
 /// The poll loop, on its own thread for as long as the app runs. The state survives a restart in
 /// `tracker.json`, so the first poll after one closes the old stay where it ended.
 pub fn start(app: AppHandle, dir: PathBuf) {
+    crate::controller::start();
     watch_foreground(app.clone());
     start_sync(app.clone());
     std::thread::spawn(move || {
