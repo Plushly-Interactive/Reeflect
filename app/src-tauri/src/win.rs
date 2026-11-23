@@ -486,7 +486,7 @@ pub fn start(app: AppHandle, dir: PathBuf) {
                 eprintln!("tracker: {e}");
             }
             if let Ok(bytes) = serde_json::to_vec(&state) {
-                let _ = std::fs::write(&path, bytes);
+                let _ = crate::write_atomic(&path, &bytes);
             }
             std::thread::sleep(POLL);
         }

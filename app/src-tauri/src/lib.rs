@@ -117,22 +117,82 @@ impl Core {
 pub struct Prefs {
     path: PathBuf,
     pub data: Map<String, Value>,
+    /// Set when the file was unreadable and the load fell back to the backup or to empty settings.
+    pub recovered: Option<String>,
 }
 
 impl Prefs {
+    /// A damaged file never blocks a start: it is set aside, and the last backup (or empty settings)
+    /// takes its place. Only a file the system refuses to read stays an error.
     pub fn load(path: PathBuf) -> Result<Prefs, String> {
-        let data = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("prefs.json: {e}"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Prefs { path, data: Map::new(), recovered: None }),
             Err(e) => return Err(format!("prefs.json: {e}")),
         };
-        Ok(Prefs { path, data })
+        if let Ok(data) = serde_json::from_slice(&bytes) {
+            return Ok(Prefs { path, data, recovered: None });
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let broken = path.with_extension(format!("json.broken-{stamp}"));
+        match std::fs::rename(&path, &broken) {
+            Ok(()) => {}
+            // Another thread set it aside first and wrote the recovered file.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Prefs::load(path),
+            Err(e) => return Err(format!("prefs.json: {e}")),
+        }
+        let backup = std::fs::read(path.with_extension("json.bak")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let source = if backup.is_some() { "the settings saved at its last start" } else { "empty settings" };
+        let prefs = Prefs {
+            path,
+            data: backup.unwrap_or_default(),
+            recovered: Some(format!("The settings file was damaged. Reeflect started with {source}.\n\nThe damaged file is kept as:\n{}", broken.display())),
+        };
+        prefs.save()?;
+        Ok(prefs)
     }
 
     fn save(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec(&self.data).map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, bytes).map_err(|e| format!("prefs.json: {e}"))
+        write_atomic(&self.path, &bytes).map_err(|e| format!("prefs.json: {e}"))
     }
+
+    /// The copy a damaged file falls back to; taken at each start, after a good load.
+    pub fn backup(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&self.data).map_err(|e| e.to_string())?;
+        write_atomic(&self.path.with_extension("json.bak"), &bytes).map_err(|e| format!("prefs.json.bak: {e}"))
+    }
+}
+
+/// A crash mid-write leaves the old file or the new one, never a blank one: the bytes reach the
+/// disk in a temporary file first, and the rename replaces the target in one step.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+/// A native message box on its own thread: on the event loop's thread Windows closes it at once.
+#[cfg(windows)]
+fn message_box(text: String, error: bool) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONWARNING, MB_OK};
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = "Reeflect".encode_utf16().chain([0]).collect();
+        let icon = if error { MB_ICONERROR } else { MB_ICONWARNING };
+        unsafe { MessageBoxW(None, windows::core::PCWSTR(text.as_ptr()), windows::core::PCWSTR(title.as_ptr()), MB_OK | icon) };
+    })
+}
+
+/// A failed start otherwise closes with no sign; the message names the cause.
+fn report_start_error(e: &str) {
+    eprintln!("{e}");
+    #[cfg(windows)]
+    let _ = message_box(format!("Reeflect could not start.\n\n{e}"), true).join();
 }
 
 // No lock around the core: the library locks per session itself, and a sync waiting on the server
@@ -401,6 +461,31 @@ fn stay_running(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(desktop)]
+    stay_running(app)?;
+    let dir = app.path().app_data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let prefs = Prefs::load(dir.join("prefs.json")).map_err(|e| format!("{e}\nFile: {}", dir.join("prefs.json").display()))?;
+    if let Some(notice) = &prefs.recovered {
+        eprintln!("{notice}");
+        #[cfg(windows)]
+        message_box(notice.clone(), false);
+    }
+    prefs.backup()?;
+    let base_url = prefs.data.get("_syncBaseUrl").and_then(Value::as_str).unwrap_or(SYNC_BASE_URL_DEFAULT).to_string();
+    let client_type = if cfg!(target_os = "android") { "app" } else { "desktop" };
+    let config = json!({ "clientType": client_type, "baseUrl": base_url }).to_string();
+    let core = Core::open(library_path(app.path().resource_dir().ok()), dir.to_str().ok_or("data dir is not UTF-8")?, &config)?;
+    let groups = prefs.data.get("resourceGroups").cloned().unwrap_or_else(|| json!([]));
+    let reply: Value = serde_json::from_str(&core.call("groups.edit", &json!({ "before": [], "groups": groups, "initialize": true }).to_string())?)?;
+    if let Some(error) = reply.get("error") { return Err(error.to_string().into()); }
+    app.manage(AppState { core, prefs: Mutex::new(prefs) });
+    #[cfg(windows)]
+    win::start(app.handle().clone(), dir);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -415,24 +500,64 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            #[cfg(desktop)]
-            stay_running(app)?;
-            let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
-            let prefs = Prefs::load(dir.join("prefs.json"))?;
-            let base_url = prefs.data.get("_syncBaseUrl").and_then(Value::as_str).unwrap_or(SYNC_BASE_URL_DEFAULT).to_string();
-            let client_type = if cfg!(target_os = "android") { "app" } else { "desktop" };
-            let config = json!({ "clientType": client_type, "baseUrl": base_url }).to_string();
-            let core = Core::open(library_path(app.path().resource_dir().ok()), dir.to_str().ok_or("data dir is not UTF-8")?, &config)?;
-            let groups = prefs.data.get("resourceGroups").cloned().unwrap_or_else(|| json!([]));
-            let reply: Value = serde_json::from_str(&core.call("groups.edit", &json!({ "before": [], "groups": groups, "initialize": true }).to_string())?)?;
-            if let Some(error) = reply.get("error") { return Err(error.to_string().into()); }
-            app.manage(AppState { core, prefs: Mutex::new(prefs) });
-            #[cfg(windows)]
-            win::start(app.handle().clone(), dir);
-            Ok(())
+            setup(app).inspect_err(|e| report_start_error(&e.to_string()))
         })
         .invoke_handler(tauri::generate_handler![core_call, prefs_get, prefs_set, prefs_remove, app_version])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_no_temporary() {
+        let dir = std::env::temp_dir().join(format!("reeflect-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        super::write_atomic(&path, b"{\"a\":1}").unwrap();
+        super::write_atomic(&path, b"{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":2}");
+        assert!(!dir.join("prefs.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("reeflect-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn broken_files(dir: &std::path::Path) -> Vec<Vec<u8>> {
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("prefs.json.broken-")).map(|e| std::fs::read(e.path()).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_blank_settings_file_falls_back_to_the_backup_and_is_kept_aside() {
+        let dir = temp("prefs-backup");
+        let path = dir.join("prefs.json");
+        std::fs::write(&path, br#"{"weekStart":"sun"}"#).unwrap();
+        let good = super::Prefs::load(path.clone()).unwrap();
+        assert!(good.recovered.is_none());
+        good.backup().unwrap();
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let prefs = super::Prefs::load(path.clone()).unwrap();
+        assert_eq!(prefs.data.get("weekStart").and_then(|v| v.as_str()), Some("sun"));
+        assert!(prefs.recovered.as_deref().unwrap().contains("last start"));
+        assert_eq!(broken_files(&dir), vec![vec![0u8; 64]]);
+        assert!(super::Prefs::load(path).unwrap().recovered.is_none(), "the recovered file is written back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_blank_settings_file_without_a_backup_starts_empty() {
+        let dir = temp("prefs-empty");
+        let path = dir.join("prefs.json");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let prefs = super::Prefs::load(path).unwrap();
+        assert!(prefs.data.is_empty());
+        assert!(prefs.recovered.as_deref().unwrap().contains("empty settings"));
+        assert_eq!(broken_files(&dir).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

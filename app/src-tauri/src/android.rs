@@ -27,6 +27,10 @@ fn core(dir: &Path) -> Result<&'static Core, String> {
         return Ok(c);
     }
     let prefs = Prefs::load(dir.join("prefs.json"))?;
+    if let Some(notice) = &prefs.recovered {
+        eprintln!("{notice}");
+    }
+    prefs.backup()?;
     let base_url = prefs.data.get("_syncBaseUrl").and_then(Value::as_str).unwrap_or(crate::SYNC_BASE_URL_DEFAULT).to_string();
     let config = json!({ "clientType": "app", "baseUrl": base_url }).to_string();
     let opened = Core::open(crate::library_path(None), dir.to_str().ok_or("data dir")?, &config)?;
@@ -68,7 +72,7 @@ fn with_state<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T, String>) ->
     }
     let state = guard.as_mut().unwrap();
     let out = f(state)?;
-    std::fs::write(state_path(dir), serde_json::to_vec(state).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    crate::write_atomic(&state_path(dir), &serde_json::to_vec(state).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
