@@ -3,12 +3,13 @@
 //! and on every poll, the core's verdict: a blocked program is minimized and Reeflect covers it with
 //! the blocked page, as the Android shield does. Win32 calls only; nothing is decided here.
 use crate::AppState;
-use crate::tracker::{self, Front, Rows, State, Web};
+use crate::desktop::{CoreRows, GAP_MS, HOLD_MS, POLL, blocked, idle_ms, now_ms, remember_name, start_sync};
+use crate::tracker::{self, Front, State};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND};
 use windows::Win32::Storage::Packaging::Appx::{GetPackageFullName, GetPackagePathByFullName};
@@ -31,19 +32,8 @@ use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::core::{Interface, PCWSTR, PWSTR};
 
-const POLL: Duration = Duration::from_secs(5);
-const SYNC_EVERY: Duration = Duration::from_secs(60);
-/// Three missed polls: the machine slept, or the app was not running.
-const GAP_MS: i64 = 15_000;
-const DEFAULT_IDLE_THRESHOLD_SEC: i64 = 300;
-/// Silence this long ends a program's `audio` row: three polls, invented.
-const HOLD_MS: i64 = 15_000;
 /// Program icons at the size Android's launcher icons use.
 const ICON_PX: i32 = 64;
-
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
 
 /// The program that owns a window: its file's full path, and for a Store app its package.
 struct Program {
@@ -279,54 +269,6 @@ fn file_name(path: &[u16]) -> String {
     path.rsplit('\\').next().unwrap_or(&path).to_lowercase()
 }
 
-fn call(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, String> {
-    let state = app.state::<AppState>();
-    let reply = state.core.call(cmd, &args.to_string())?;
-    let reply: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
-    match reply.get("error") {
-        Some(e) => Err(e.as_str().unwrap_or("error").to_string()),
-        None => Ok(reply.get("ok").cloned().unwrap_or(Value::Null)),
-    }
-}
-
-struct CoreRows<'a>(&'a AppHandle);
-
-impl Rows for CoreRows<'_> {
-    fn append(&self, kind: &str, package: &str, label: Option<&str>, _web: Option<&Web>, from: i64, to: i64) -> Result<u64, String> {
-        let row = json!({ "domain": package, "label": label, "kind": kind, "from": from, "to": to });
-        let ids = call(self.0, "rows.append", json!({ "rows": [row] }))?;
-        ids.get(0).and_then(Value::as_u64).ok_or_else(|| "rows.append: no id".to_string())
-    }
-    fn touch(&self, local_id: u64, to: i64) -> Result<(), String> {
-        call(self.0, "rows.touch", json!({ "localId": local_id, "to": to })).map(|_| ())
-    }
-}
-
-fn pref(app: &AppHandle, key: &str) -> Option<Value> {
-    app.state::<AppState>().prefs.lock().ok().and_then(|p| p.data.get(key).cloned())
-}
-
-/// One sync run a minute, on its own thread, as the Android service does: without it the app synced
-/// only when a page asked. A device with no account answers an error at once; it is only logged.
-fn start_sync(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        let week_start: String = pref(&app, "weekStart").and_then(|w| w.as_str().map(|w| w.chars().take(3).collect())).unwrap_or_else(|| "mon".into());
-        if let Err(e) = call(&app, "sync.run", json!({ "time": { "weekStart": week_start } })) {
-            eprintln!("sync: {e}");
-        }
-        std::thread::sleep(SYNC_EVERY);
-    });
-}
-
-/// Does an over-limit desktop rule cover `exe` right now? The route to the blocked page.
-fn blocked(app: &AppHandle, exe: &str) -> Option<String> {
-    let rules = pref(app, "rules").filter(|r| r.as_array().is_some_and(|r| !r.is_empty()))?;
-    let week_start: String = pref(app, "weekStart").and_then(|w| w.as_str().map(|w| w.chars().take(3).collect())).unwrap_or_else(|| "mon".into());
-    let verdict = call(app, "verdict", json!({ "rules": rules, "time": { "weekStart": week_start } })).ok()?;
-    let covers = |m: &Value| call(app, "matchesRule", json!({ "matcher": m, "source": "desktop", "domain": exe, "path": "" })).ok() == Some(Value::Bool(true));
-    tracker::blocking_rule(&verdict, &rules, exe, "desktop", covers).map(|(rule, label)| tracker::blocked_route(&rule, exe, &label) + &tracker::stats_query(&verdict, &rule))
-}
-
 /// A blocked program in front gives way: minimized, with Reeflect maximized over it on the blocked
 /// page. Restoring it brings it to the front again, which lands here again.
 fn shield(app: &AppHandle, window: HWND) {
@@ -404,21 +346,6 @@ fn watch_foreground(app: AppHandle) {
     });
 }
 
-/// The pages name a program from `_syncAppLabels`, which sync fills with the names other devices
-/// captured. This device's own names go there too, so the pages know them with or without sync.
-fn remember_name(app: &AppHandle, exe: &str, label: &str) {
-    let state = app.state::<AppState>();
-    let Ok(mut prefs) = state.prefs.lock() else { return };
-    let names = prefs.data.entry("_syncAppLabels").or_insert_with(|| json!({}));
-    if names.get(exe).and_then(Value::as_str) == Some(label) {
-        return;
-    }
-    if let Some(map) = names.as_object_mut() {
-        map.insert(exe.to_string(), Value::from(label));
-    }
-    let _ = prefs.save();
-}
-
 /// The pages draw a program's icon from `_appIcons` ({exe: data URL}), as Android's come with the
 /// installed-apps list. Extracted before the lock, so a page asking for prefs never waits on Win32.
 fn remember_icon(app: &AppHandle, exe: &str, path: &[u16]) {
@@ -433,11 +360,6 @@ fn remember_icon(app: &AppHandle, exe: &str, path: &[u16]) {
         map.insert(exe.to_string(), Value::from(url));
     }
     let _ = prefs.save();
-}
-
-fn idle_ms(app: &AppHandle) -> i64 {
-    let prefs = app.state::<AppState>().prefs.lock().ok().and_then(|p| p.data.get("idleThresholdSec").and_then(Value::as_i64));
-    prefs.unwrap_or(DEFAULT_IDLE_THRESHOLD_SEC) * 1000
 }
 
 /// The poll loop, on its own thread for as long as the app runs. The state survives a restart in

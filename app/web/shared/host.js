@@ -3,11 +3,12 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const unlisteners = new Map();
-const version = await invoke('app_version');
+// Set by the app before any page script runs (lib.rs, `js_init_script`): no top-level await here.
+const version = window.__REEFLECT_VERSION__;
 const BLANK_ICON = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
 const android = /Android/i.test(navigator.userAgent);
-// Windows runs the same shield as Android, from win.rs.
-const shield = android || /Windows/i.test(navigator.userAgent);
+// Windows and Linux run the same shield as Android, from win.rs and linux/mod.rs.
+const shield = android || /Windows|Linux/i.test(navigator.userAgent);
 // Desktop runs without native decorations (`decorations: false`), so the titlebar drives the window.
 // Android has no window at all.
 const appWindow = android ? null : window.__TAURI__.window.getCurrentWindow();

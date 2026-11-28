@@ -30,3 +30,14 @@ windows = { version = "0.62", features = ["Gaming_Input", "Win32_Foundation", "W
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-autostart = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pelite = "0.10"
+x11rb = "0.13"
+zbus = "5"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+libc = "0.2"
+tauri-plugin-single-instance = "2"
+webkit2gtk = "=2.0.2"

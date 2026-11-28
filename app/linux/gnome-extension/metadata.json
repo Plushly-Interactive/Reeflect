@@ -1,0 +1,6 @@
+{
+  "uuid": "reeflect-focus@reeflect.app",
+  "name": "Reeflect focus",
+  "description": "Tells the Reeflect app which program owns the window in front. GNOME shows that only to its own extensions.",
+  "shell-version": ["45", "46", "47", "48", "49"]
+}

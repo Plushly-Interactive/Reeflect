@@ -1,0 +1,9 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "bundle": {
+    "targets": ["appimage"],
+    "resources": {
+      "../native/x86_64-unknown-linux-gnu/libreeflect_core_ffi.so": "libreeflect_core_ffi.so"
+    }
+  }
+}

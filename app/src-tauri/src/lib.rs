@@ -7,8 +7,12 @@ mod android;
 mod dpapi;
 #[cfg(windows)]
 mod controller;
+#[cfg(any(windows, target_os = "linux"))]
+mod desktop;
 #[cfg(target_os = "android")]
 mod keystore;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod tracker;
 #[cfg(windows)]
@@ -205,9 +209,11 @@ struct AppState {
 /// One command of the core, JSON in, `{"ok": ...}` or `{"error": "..."}` out. The reply goes as raw
 /// bytes: returned as a string, Tauri escapes it into a second layer of JSON and the page parses
 /// it twice, which is slow on a 24 MB `dashboard.shapes` reply.
+/// Off the main thread: a command without `async` runs there, and a long call (linking a device,
+/// a first sync of every device's rows) froze the window until it returned.
 #[tauri::command]
-fn core_call(state: State<AppState>, cmd: String, args: String) -> Result<tauri::ipc::Response, String> {
-    let reply = state.core.call(&cmd, &args)?;
+async fn core_call(app: AppHandle, cmd: String, args: String) -> Result<tauri::ipc::Response, String> {
+    let reply = tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().core.call(&cmd, &args)).await.map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(reply.into_bytes()))
 }
 
@@ -373,7 +379,12 @@ async fn leave<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
         win::leave(&app);
         Ok(Value::Null)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::leave(&app);
+        Ok(Value::Null)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     tracker_call(&app, "leave", Value::Null)
 }
 
@@ -382,8 +393,11 @@ async fn launch_app<R: Runtime>(app: AppHandle<R>, pkg: String) -> Result<Value,
     tracker_call(&app, "launchApp", json!({ "pkg": pkg }))
 }
 
-fn tracker<R: Runtime>() -> TauriPlugin<R> {
+/// The app version reaches the pages before their first script, so `host.js` needs no top-level
+/// `await`: WebKitGTK 2.50 ran a page module before an awaiting dependency had finished.
+fn tracker<R: Runtime>(version: &str) -> TauriPlugin<R> {
     PluginBuilder::new("tracker")
+        .js_init_script(format!("window.__REEFLECT_VERSION__ = {};", Value::from(version)))
         .setup(|app, api| {
             #[cfg(target_os = "android")]
             app.manage(Tracker(api.register_android_plugin("app.reeflect", "TrackerPlugin")?));
@@ -398,6 +412,49 @@ fn tracker<R: Runtime>() -> TauriPlugin<R> {
 /// The window goes to the tray. A blocked page gives way to the dashboard for the next time
 /// Reeflect opens, as on Android: hiding a window fires no `visibilitychange` in the page.
 #[cfg(desktop)]
+/// Linux: start at login through a user unit on `graphical-session.target`, which Game Mode on the
+/// Steam Deck and systemd-managed desktops (KDE, GNOME) start, and an XDG autostart entry for the
+/// rest; the single-instance plugin drops the second start. Both point at the
+/// AppImage file itself (`$APPIMAGE`), never at the temporary folder it runs from.
+#[cfg(target_os = "linux")]
+fn linux_autostart() {
+    let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) else { return };
+    let Some(config) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))) else { return };
+    let exe = appimage.to_string_lossy();
+    let unit = format!("[Unit]
+Description=Reeflect
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=\"{exe}\" {HIDDEN}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+");
+    let entry = format!("[Desktop Entry]
+Type=Application
+Name=Reeflect
+Exec=\"{}\" {HIDDEN}
+X-GNOME-Autostart-enabled=true
+", appimage.to_string_lossy());
+    let write = |path: PathBuf, text: &str| -> std::io::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap_or(&config))?;
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+            std::fs::write(&path, text)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write(config.join("systemd/user/reeflect.service"), &unit).and_then(|_| write(config.join("autostart/reeflect.desktop"), &entry)) {
+        eprintln!("autostart: {e}");
+        return;
+    }
+    let _ = std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status();
+    let _ = std::process::Command::new("systemctl").args(["--user", "enable", "reeflect.service"]).status();
+}
+
 pub(crate) fn hide_to_tray<R: Runtime>(w: &tauri::WebviewWindow<R>) {
     if let Ok(url) = w.url() {
         if url.path().ends_with("/blocked/blocked.html") {
@@ -418,10 +475,14 @@ const HIDDEN: &str = "--hidden";
 #[cfg(desktop)]
 fn stay_running(app: &tauri::App) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    #[cfg(not(target_os = "linux"))]
     use tauri_plugin_autostart::ManagerExt;
     app.handle().plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![HIDDEN])))?;
     if !cfg!(debug_assertions) {
+        #[cfg(not(target_os = "linux"))]
         let _ = app.autolaunch().enable();
+        #[cfg(target_os = "linux")]
+        linux_autostart();
     }
     use tauri::menu::{Menu, MenuItem};
     fn show_main<R: Runtime>(app: &AppHandle<R>) {
@@ -452,7 +513,10 @@ fn stay_running(app: &tauri::App) -> tauri::Result<()> {
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
     }
-    tray.build(app)?;
+    // Game Mode on the Steam Deck has no tray: Reeflect runs on without one.
+    if let Err(e) = tray.build(app) {
+        eprintln!("tray: {e}");
+    }
     if std::env::args().any(|a| a == HIDDEN) {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.hide();
@@ -483,13 +547,47 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(AppState { core, prefs: Mutex::new(prefs) });
     #[cfg(windows)]
     win::start(app.handle().clone(), dir);
+    #[cfg(target_os = "linux")]
+    linux::start(app.handle().clone(), dir);
+    // WebKitGTK keeps the page's console to itself; on Linux it goes to the app's log (journalctl).
+    // The page reloads so that errors from its first load are written too.
+    #[cfg(target_os = "linux")]
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.with_webview(|view| {
+            use webkit2gtk::{SettingsExt, WebViewExt};
+            if let Some(settings) = view.inner().settings() {
+                settings.set_enable_write_console_messages_to_stdout(true);
+            }
+        });
+        let _ = w.eval("location.reload()");
+    }
     Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tracker())
+    let context = tauri::generate_context!();
+    // Game Mode's session hands its services no display; gamescope's own X server is always `:0`.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_lowercase().contains("gamescope")) {
+        unsafe { std::env::set_var("DISPLAY", ":0") };
+    }
+    let builder = tauri::Builder::default();
+    // A second start (Steam's library in Game Mode, the app menu) shows the running Reeflect.
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        // The login start comes twice where a desktop runs both the unit and the autostart entry.
+        if args.iter().any(|a| a == HIDDEN) {
+            return;
+        }
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }));
+    builder
+        .plugin(tracker(&context.package_info().version.to_string()))
         .on_window_event(|_window, _event| {
             #[cfg(desktop)]
             if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
@@ -503,7 +601,7 @@ pub fn run() {
             setup(app).inspect_err(|e| report_start_error(&e.to_string()))
         })
         .invoke_handler(tauri::generate_handler![core_call, prefs_get, prefs_set, prefs_remove, app_version])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
 

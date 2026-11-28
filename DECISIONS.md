@@ -2,6 +2,11 @@
 
 TL;DR: consequential choices, newest first, ≤5 lines each. Format: Date · Decision · Why · Rejected · Consequence.
 
+2026-11-28 · Linux app: one Reeflect process per session, started by a user unit on `graphical-session.target`.
+Why: Game Mode runs no XDG autostart and has no tray; one process keeps one writer and one sync.
+Rejected: a headless tracker beside a window process (two writers, overlapping sync runs).
+Consequence: a Game Mode ↔ Desktop switch restarts Reeflect; desktops without the target use XDG autostart.
+
 2026-11-17 · Import Quartet logs as estimated active time.
 Why: recover missing PC and Deck history; the owner approved.
 Rejected: replace November rows or assign Deck time to Windows.
@@ -101,8 +106,3 @@ Consequence: `statusText` in `syncClient.js` replaces the sync page's own render
 Why: `deviceLabeler` retried whenever an id lacked a cached name, and a merged-away id can never gain one; the underlying stale row is now fixed at the core (reeflect-sync), but a name lookup gated on presence, not identity, would keep firing regardless.
 Rejected: filtering the ghost id out of the picker client-side (the row it counts is the real bug; hiding the entry without the core fix would have hidden double-counted time, not fixed it).
 Consequence: `_syncDeviceNames` gets a `null` sentinel for a confirmed-absent id; a real `devices()` read (opening the sync page) drops it again if the device returns.
-
-2026-09-14 · Sync progress is one bar under every page's header, painted from the core's status record; the run belongs to the host, and a page only hands it over
-Why: the sync page's own counter died with the page and starved once engine calls were serialized; the owner wants progress wherever the user is.
-Rejected: a sync-page-only indicator; a driver loop per host (duplicate); a second progress record beside the status (duplicate).
-Consequence: `host.sync.call` (a page → the background worker; null where the host runs the core itself); `syncClient.runSync` joins a run in flight, no Web Lock; `syncStrip.js` polls `syncStatus` and hides a record unchanged for a minute (a run that died with its process); the sync page keeps only its busy marker.

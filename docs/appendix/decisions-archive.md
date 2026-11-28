@@ -2,6 +2,11 @@
 
 TL;DR: older entries moved out of DECISIONS.md to keep it inside its budget. Same format, newest first.
 
+2026-09-14 · Sync progress is one bar under every page's header, painted from the core's status record; the run belongs to the host, and a page only hands it over
+Why: the sync page's own counter died with the page and starved once engine calls were serialized; the owner wants progress wherever the user is.
+Rejected: a sync-page-only indicator; a driver loop per host (duplicate); a second progress record beside the status (duplicate).
+Consequence: `host.sync.call` (a page → the background worker; null where the host runs the core itself); `syncClient.runSync` joins a run in flight, no Web Lock; `syncStrip.js` polls `syncStatus` and hides a record unchanged for a minute (a run that died with its process); the sync page keeps only its busy marker.
+
 2026-10-09 · Sync runs every minute on every host: the extension alarm, a Windows thread, the Android service
 Why: the owner wants changes on other devices within a minute; the 1-to-5-minute formula and Android's 15 minutes were too slow, and Windows synced only when a page asked.
 Rejected: keeping the rule-based formula (the owner chose a fixed minute); syncing Windows from the page (no page open, no sync).

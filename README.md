@@ -4,7 +4,7 @@ TL;DR: Reeflect tracks website time and blocks sites past hourly, daily or weekl
 
 ## What it does
 
-- **Tracks** active, audio-playing and idle time per site. The app also tracks Android apps and Windows programs; Linux and macOS show pages only. See [android-app](docs/features/android-app.md).
+- **Tracks** active, audio-playing and idle time per site. The app also tracks Android apps, Windows programs and Linux programs (most desktops, and Steam Deck Game Mode); macOS shows pages only. See [android-app](docs/features/android-app.md).
 - **Blocks** sites, apps or [groups](docs/features/groups.md) past a limit, with a quote on the blocked page.
 - **Shows** dashboards, group activity, per-site and per-path views, a timeline and a popup.
 - **Manages storage**: prune, delete, export to JSON, import.
@@ -88,6 +88,7 @@ All smoke tests need `node scripts/os/assemble.mjs` first. Each one opens a real
 | Build a debug APK for the emulator | `npm run android:debug` | for `x86_64` (the emulator); installs as `app.reeflect.debug` |
 | Build a release APK for a phone | `npm run android:release` | assembles `app/dist`, builds for `aarch64` (current phones), copies it over `D:\Phone\Reeflect.apk`, then deletes its 5.5 GB Rust target dir. **A phone refuses the APK until the one-time [release signing](docs/features/android-app.md#release-signing) setup** |
 | Build the Windows installer | `cd app && npx tauri build` | MSI only, core DLL inside (`tauri.windows.conf.json`); unsigned: SmartScreen warns. Bump the version before each build you install, or it cannot replace the old one |
+| Build the Linux AppImage | `app/linux/build-appimage.sh` | in an Ubuntu 22.04 distrobox |
 | Prune the Rust build cache | `cargo sweep -t 14` in `app/src-tauri/` | deletes build files unused for 14 days ([build-target-cache](docs/appendix/build-target-cache.md)) |
 | Release the extension | push a `vX.Y.Z` tag | `.github/workflows/package.yml` attaches `reeflect.zip` to a GitHub release |
 
