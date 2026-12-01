@@ -50,9 +50,22 @@ function blockedUrl(ruleId, m, index, originalUrl, quoteId, entry) {
     params.set('site', m.target);
     if (m.path) params.set('path', m.path);
   }
-  if (originalUrl) params.set('url', originalUrl);
   if (quoteId) params.set('quoteId', quoteId);
-  return chrome.runtime.getURL(`src/pages/blocked/blocked.html?${params}`);
+  const page = (p) => chrome.runtime.getURL(`src/pages/blocked/blocked.html?${p}`);
+  if (!originalUrl) return page(params);
+  // Chrome refuses a navigation past 2 MB ("Navigation rejected."), and the original URL grows
+  // when percent-encoded. A tab that big still gets blocked; unblock then falls back to site/path.
+  const withOriginal = new URLSearchParams(params);
+  withOriginal.set('url', originalUrl);
+  const full = page(withOriginal);
+  return full.length <= MAX_BLOCKED_URL ? full : page(params);
+}
+
+const MAX_BLOCKED_URL = 1_000_000;
+
+// A tab can refuse a navigation (closed meanwhile, browser shutting down). The next check retries.
+function navigateTab(tabId, url) {
+  chrome.tabs.update(tabId, { url }).catch((e) => dbg('navigateTab: rejected', tabId, e?.message));
 }
 
 function buildRule(ruleId, m, index, id, quoteId, entry) {
@@ -112,7 +125,7 @@ async function reloadMatchingTabs(overage) {
     // ourselves with the original URL preserved — returnUnblockedTabs uses it to
     // restore the exact page on unblock. (DNR still catches fresh navigations;
     // those carry no original URL and fall back to the rule target.)
-    chrome.tabs.update(tab.id, { url: blockedUrl(ruleId, entry.web[index], index, tab.url, quoteId, entry) });
+    navigateTab(tab.id, blockedUrl(ruleId, entry.web[index], index, tab.url, quoteId, entry));
   }
   return blockedSites;
 }
@@ -135,13 +148,13 @@ async function returnUnblockedTabs(overage) {
     // block); fall back to the rule target for tabs DNR blocked on a fresh nav.
     const original = blockedOriginalUrl(tab.url);
     if (original?.startsWith('http')) {
-      chrome.tabs.update(tab.id, { url: original });
+      navigateTab(tab.id, original);
       continue;
     }
     const site = params.get('site');
     const path = params.get('path');
     if (!site) continue;
-    chrome.tabs.update(tab.id, { url: `https://${site}${path ? `/${path}` : ''}` });
+    navigateTab(tab.id, `https://${site}${path ? `/${path}` : ''}`);
   }
 }
 
